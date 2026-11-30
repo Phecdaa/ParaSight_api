@@ -22,6 +22,18 @@ from app.services.image_utils import (
 router = APIRouter()
 VALID_MODES = ("single", "smear")
 
+
+@router.get("/")
+async def root(request: Request):
+    loaded = getattr(request.app.state, "inference_service", None) is not None
+    return {
+        "service": "ParaSight Malaria Detection API",
+        "status": "ok",
+        "model_loaded": loaded,
+        "docs": "/docs",
+    }
+
+
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request):
     loaded = getattr(request.app.state, "inference_service", None) is not None
