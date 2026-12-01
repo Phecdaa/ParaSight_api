@@ -172,6 +172,8 @@ class YoloSmearDetector:
 
         boxes_cxcywh = mat[:, :4].copy()
         cls_scores = mat[:, 4:6]
+        if float(np.min(cls_scores)) < -0.05 or float(np.max(cls_scores)) > 1.05:
+            cls_scores = 1.0 / (1.0 + np.exp(-np.clip(cls_scores, -60.0, 60.0)))
 
         cls_ids = np.argmax(cls_scores, axis=1)
         confs = cls_scores[np.arange(len(cls_scores)), cls_ids]

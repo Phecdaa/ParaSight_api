@@ -85,6 +85,14 @@ def main() -> None:
         raise RuntimeError(f"Selisih konversi terlalu besar: {diff}")
     print("Conversion & verification succeeded!")
 
+    yolo_path = BASE_DIR / "models" / "malaria_yolo.tflite"
+    if yolo_path.exists():
+        y_interp = Interpreter(model_path=str(yolo_path))
+        y_interp.allocate_tensors()
+        y_in = y_interp.get_input_details()[0]
+        y_out = y_interp.get_output_details()[0]
+        print(f"Verified YOLO LiteRT model -> input={y_in['shape']} ({y_in['dtype']}), output={y_out['shape']}")
+
 
 if __name__ == "__main__":
     main()
