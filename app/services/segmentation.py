@@ -6,15 +6,16 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
+from PIL import Image
 
 if TYPE_CHECKING:
     from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
-CORE_RATIO = 0.55
-MIN_FILL_RATIO = 0.42
-REL_AREA_MIN, REL_AREA_MAX = 0.35, 2.15
+CORE_RATIO = 0.52
+MIN_FILL_RATIO = 0.40
+REL_AREA_MIN, REL_AREA_MAX = 0.35, 2.25
 
 
 @dataclass
@@ -49,7 +50,6 @@ def _build_fov_and_binary_mask(gray: np.ndarray, kernel: np.ndarray) -> tuple[np
 
     fov = np.full((h, w), 255, dtype=np.uint8)
     if center_p75 > 110.0:
-        # Deteksi area gelap pekat yang menempel di bingkai luar (vignette lensa mikroskop)
         dark = (blur < 40).astype(np.uint8)
         n_lbl, lbl = cv2.connectedComponents(dark)
         if n_lbl > 1:
@@ -71,7 +71,6 @@ def _build_fov_and_binary_mask(gray: np.ndarray, kernel: np.ndarray) -> tuple[np
         )
         mask = np.where((blur <= otsu_val) & (fov > 0), 255, 0).astype(np.uint8)
     else:
-        # Latar gelap (mis. kolase sel berlatar hitam)
         _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         if np.count_nonzero(mask) / (h * w) > 0.75:
             mask = cv2.bitwise_not(mask)
@@ -98,9 +97,24 @@ def _fill_cell_holes(mask: np.ndarray, max_hole_area: float) -> np.ndarray:
     return filled
 
 
-def _label_boxes(markers: np.ndarray):
-    w = markers.shape[1]
-    flat = markers.ravel()
+def _white_balance_for_nih(rgb: np.ndarray, bg_color: np.ndarray) -> np.ndarray:
+    """
+    Normalisasi white-balance pencahayaan mikroskop (mis. lampu LED kebiruan/kekuningan)
+    agar rona sitoplasma sel sesuai distribusi dataset pelatihan NIH (latar putih netral).
+    """
+    bg_f = bg_color.astype(np.float32)
+    if float(bg_f.min()) < 115.0:
+        return rgb
+    target = float(np.clip(bg_f.max(), 220.0, 245.0))
+    gain = np.clip(target / np.maximum(bg_f, 1.0), 0.80, 1.30)
+    if float(np.max(np.abs(gain - 1.0))) < 0.02:
+        return rgb
+    return np.clip(rgb.astype(np.float32) * gain[None, None, :], 0, 255).astype(np.uint8)
+
+
+def _label_boxes(cell_labels: np.ndarray):
+    w = cell_labels.shape[1]
+    flat = cell_labels.ravel()
     idx = np.flatnonzero(flat >= 2)
     if idx.size == 0:
         return None
@@ -118,30 +132,50 @@ def _label_boxes(markers: np.ndarray):
     return labels, areas, x0, y0, x1, y1
 
 
-def _make_crop(rgb, markers, label, box, pad_frac, mode, bg_color, out_size) -> np.ndarray:
+def _make_crop(
+    rgb: np.ndarray,
+    cell_labels: np.ndarray,
+    label: int,
+    box: tuple[int, int, int, int],
+    pad_frac: float,
+    mode: str,
+    bg_color: np.ndarray,
+    out_size: int,
+) -> np.ndarray:
+    """
+    Potong sel persis mengikuti format dataset NIH cell_images:
+    - Tanpa halo latar putih di sekeliling tepi sel (cell_labels sudah di-intersect dengan filled > 0)
+    - Tight bounding box langsung di-resize bilinear ke (224, 224) sama seperti decode_image & train.py
+    """
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = box
     bw, bh = x1 - x0 + 1, y1 - y0 + 1
-    side = max(8, int(round(max(bw, bh) * (1.0 + 2.0 * pad_frac))))
-    cx, cy = (x0 + x1 + 1) / 2.0, (y0 + y1 + 1) / 2.0
-    sx0, sy0 = int(round(cx - side / 2.0)), int(round(cy - side / 2.0))
+    pad_x = int(round(bw * pad_frac))
+    pad_y = int(round(bh * pad_frac))
 
-    cx0, cy0 = max(sx0, 0), max(sy0, 0)
-    cx1, cy1 = min(sx0 + side, w), min(sy0 + side, h)
+    cx0, cy0 = max(x0 - pad_x, 0), max(y0 - pad_y, 0)
+    cx1, cy1 = min(x1 + 1 + pad_x, w), min(y1 + 1 + pad_y, h)
+
     patch = rgb[cy0:cy1, cx0:cx1].copy()
-
     fill = np.zeros(3, np.uint8) if mode == "black" else bg_color
     if mode != "keep":
-        region = (markers[cy0:cy1, cx0:cx1] == label).astype(np.uint8)
-        dil_k = max(3, int(round(side / 28))) | 1
-        region = cv2.dilate(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k)))
-        patch[region == 0] = fill
+        region = cell_labels[cy0:cy1, cx0:cx1] == label
+        # Erosi halus 1px bila sel cukup besar untuk membuang piksel transisi latar putih di pinggir
+        if min(bw, bh) >= 48:
+            region_u8 = cv2.erode(
+                region.astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                iterations=1,
+            )
+            if np.count_nonzero(region_u8) >= 0.7 * np.count_nonzero(region):
+                region = region_u8 > 0
+        patch[~region] = fill
+        ry, rx = np.nonzero(region)
+        if ry.size:
+            patch = patch[ry.min() : ry.max() + 1, rx.min() : rx.max() + 1]
 
-    canvas = np.empty((side, side, 3), np.uint8)
-    canvas[:] = fill
-    canvas[cy0 - sy0 : cy0 - sy0 + patch.shape[0], cx0 - sx0 : cx0 - sx0 + patch.shape[1]] = patch
-    interp = cv2.INTER_AREA if side > out_size else cv2.INTER_LINEAR
-    return cv2.resize(canvas, (out_size, out_size), interpolation=interp)
+    pil_crop = Image.fromarray(patch).resize((out_size, out_size), Image.BILINEAR)
+    return np.asarray(pil_crop, dtype=np.uint8)
 
 
 def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
@@ -152,40 +186,50 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
     if float(gray.std()) < s.smear_min_contrast:
         return _empty()
 
-    k = max(3, int(round(min(h, w) / 200))) | 1
+    k = max(3, int(round(min(h, w) / 220))) | 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
 
     mask, fov = _build_fov_and_binary_mask(gray, kernel)
     if np.count_nonzero(mask) == 0:
         return _empty()
 
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_k)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
     filled = _fill_cell_holes(mask, max_hole_area=0.025 * img_area)
     if np.count_nonzero(filled) == 0:
         return _empty()
 
-    # Inti sel via distance transform (tahan terhadap outlier sel darah putih besar)
+    # Tahap 1: estimasi kasar radius tipikal sel (r_typ)
     dist = cv2.distanceTransform(filled, cv2.DIST_L2, 5)
-    win = max(7, int(round(min(h, w) / 36))) | 1
-    local_max = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (win, win)))
-    peaks = dist[(dist == local_max) & (dist > 2.0)]
+    win_coarse = max(7, int(round(min(h, w) / 32))) | 1
+    local_max1 = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (win_coarse, win_coarse)))
+    peaks = dist[(dist == local_max1) & (dist > 2.0)]
     if peaks.size:
         ref = float(np.percentile(peaks, 75))
-        valid_peaks = peaks[peaks >= 0.25 * ref]
+        valid_peaks = peaks[peaks >= 0.30 * ref]
         r_typ = float(np.median(valid_peaks)) if valid_peaks.size else float(np.median(peaks))
     else:
         r_typ = float(dist.max())
     if r_typ <= 1.5:
         return _empty()
 
-    core = (dist >= CORE_RATIO * r_typ).astype(np.uint8) * 255
+    # Tahap 2: jendela skala adaptif berbasis r_typ agar 1 sel lonjong tidak terbelah dua
+    win_adapt = max(7, int(round(1.25 * r_typ))) | 1
+    local_max2 = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (win_adapt, win_adapt)))
+    seed_peaks = ((dist == local_max2) & (dist >= CORE_RATIO * r_typ)).astype(np.uint8) * 255
+    core = cv2.dilate(
+        seed_peaks,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(0.45 * r_typ)) | 1),) * 2),
+    )
+    core = cv2.bitwise_and(core, filled)
+
     n_core, core_lbl = cv2.connectedComponents(core)
     if n_core <= 1:
         return _empty()
 
-    # Watershed untuk memisahkan sel yang saling bersentuhan
+    # Watershed dibatasi ketat di dalam kontur sel (filled > 0) agar tidak melebar ke latar putih
     try:
         markers = core_lbl.astype(np.int32) + 1
         sure_bg = cv2.dilate(filled, kernel)
@@ -196,7 +240,10 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
         _, lbl = cv2.connectedComponents(filled)
         markers = np.where(lbl > 0, lbl + 1, 1).astype(np.int32)
 
-    boxes = _label_boxes(markers)
+    # PENTING: potong batas watershed dengan mask sel asli (filled > 0) agar bebas halo latar putih!
+    cell_labels = np.where((markers >= 2) & (filled > 0), markers, 0).astype(np.int32)
+
+    boxes = _label_boxes(cell_labels)
     if boxes is None:
         return _empty()
     labels, areas, x0, y0, x1, y1 = boxes
@@ -232,13 +279,14 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
 
     bg_px = rgb[(filled == 0) & (fov > 0)]
     bg_color = np.median(bg_px, axis=0).astype(np.uint8) if bg_px.size else np.full(3, 255, np.uint8)
+    rgb_norm = _white_balance_for_nih(rgb, bg_color)
 
     cells: list[CellCandidate] = []
     for i in cand:
         box = (int(x0[i]), int(y0[i]), int(x1[i]), int(y1[i]))
         crop = _make_crop(
-            rgb,
-            markers,
+            rgb_norm,
+            cell_labels,
             int(labels[i]),
             box,
             s.smear_crop_padding,

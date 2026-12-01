@@ -29,8 +29,8 @@ class Settings(BaseSettings):
     smear_gradcam_max_cells: int = Field(8, ge=0, le=100)
     smear_min_area_frac: float = 0.00015
     smear_max_area_frac: float = 0.15
-    smear_max_aspect_ratio: float = 2.0
-    smear_crop_padding: float = 0.10
+    smear_max_aspect_ratio: float = 2.2
+    smear_crop_padding: float = 0.0
     smear_min_contrast: float = 6.0
     smear_crop_background: Literal["black", "bg", "keep"] = "black"
 
