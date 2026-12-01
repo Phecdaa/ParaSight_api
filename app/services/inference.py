@@ -154,6 +154,7 @@ class MalariaInferenceService:
                 self.yolo_detector = YoloSmearDetector(
                     settings.yolo_model_path,
                     conf_thresh=settings.yolo_conf_threshold,
+                    para_conf_thresh=settings.yolo_para_conf_threshold,
                     iou_thresh=settings.yolo_iou_threshold,
                 )
             except Exception:

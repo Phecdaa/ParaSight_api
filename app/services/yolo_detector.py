@@ -7,6 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+# Ukuran rata-rata sel eritrosit pada dataset pelatihan BBBC041 saat citra 1600x1200 di-letterbox ke 640x640
+TARGET_TRAINING_CELL_PX = 40.0
+
 
 @dataclass
 class YoloCellBox:
@@ -47,13 +50,16 @@ def _class_agnostic_nms(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     NMS lintas kelas agar 1 sel fisik tidak mendapat 2 kotak ganda.
-    Jika ada kotak kecil yang terkurung di dalam kotak sel (IoMin > 0.78) dan salah satunya
-    berlabel Parasitized (0) dengan skor memadai, label Parasitized dipertahankan.
+    Prioritaskan deteksi Parasitized (cls 0) bila ada kandidat tumpang tindih pada sel yang sama,
+    sehingga kotak Uninfected tidak menelan deteksi parasit akibat ketimpangan jumlah sampel 1:34.
     """
     if len(boxes) == 0:
         return boxes, scores, cls_ids
 
-    order = np.argsort(-scores)
+    # Beri sedikit bobot urut bagi kelas Parasitized agar tidak tertindih kotak Uninfected saat skor berdekatan
+    effective_rank = np.where(cls_ids == 0, scores + 0.15, scores)
+    order = np.argsort(-effective_rank)
+
     keep_boxes: list[np.ndarray] = []
     keep_scores: list[float] = []
     keep_cls: list[int] = []
@@ -72,17 +78,16 @@ def _class_agnostic_nms(
 
         rest = order[1:]
         iou, iomin = _iou_with_one(cur_box, boxes[rest])
-        suppressed_mask = (iou > iou_thresh) | (iomin > 0.78)
+        suppressed_mask = (iou > iou_thresh) | (iomin > 0.72)
 
-        # Jika ada kandidat tumpang tindih di sel yang sama yang mendeteksi Parasitized kuat, prioritaskan Parasitized
         if cur_cls == 1 and np.any(suppressed_mask):
             sup_indices = rest[suppressed_mask]
             para_sup = sup_indices[cls_ids[sup_indices] == 0]
             if para_sup.size > 0:
                 best_para = int(para_sup[np.argmax(scores[para_sup])])
-                if float(scores[best_para]) >= 0.30:
-                    cur_cls = 0
-                    cur_score = float(scores[best_para])
+                cur_cls = 0
+                cur_score = float(scores[best_para])
+                cur_box = boxes[best_para].copy()
 
         keep_boxes.append(cur_box)
         keep_scores.append(cur_score)
@@ -100,13 +105,18 @@ def _class_agnostic_nms(
 class YoloSmearDetector:
     """
     Detektor multi-sel ringan berbasis YOLOv8n LiteRT (.tflite).
-    Mendukung otomatis layout NCHW (litert-torch) maupun NHWC (onnx2tf).
-    Kelas:
-      0 -> Parasitized
-      1 -> Uninfected
+    Dilengkapi Auto-Scale Calibration: jika pengguna mengunggah potongan gambar zoom dekat
+    (ukuran sel >> 40px pada kanvas 640), detektor otomatis menyesuaikan skala zoom agar diameter
+    sel cocok persis dengan skala pelatihan BBBC041 (~40px).
     """
 
-    def __init__(self, tflite_path: Path, conf_thresh: float = 0.25, iou_thresh: float = 0.45):
+    def __init__(
+        self,
+        tflite_path: Path,
+        conf_thresh: float = 0.25,
+        para_conf_thresh: float = 0.16,
+        iou_thresh: float = 0.45,
+    ):
         from ai_edge_litert.interpreter import Interpreter
 
         threads = max(1, int(os.getenv("LITERT_THREADS", "2")))
@@ -128,11 +138,13 @@ class YoloSmearDetector:
             self.img_size = inp_shape[1]
 
         self.conf_thresh = conf_thresh
+        self.para_conf_thresh = para_conf_thresh
         self.iou_thresh = iou_thresh
 
-    def _preprocess(self, rgb: np.ndarray) -> tuple[np.ndarray, float, int, int]:
+    def _preprocess(self, rgb: np.ndarray, zoom: float = 1.0) -> tuple[np.ndarray, float, int, int, int, int]:
         h0, w0 = rgb.shape[:2]
-        scale = min(self.img_size / h0, self.img_size / w0)
+        base_scale = min(self.img_size / h0, self.img_size / w0)
+        scale = base_scale * float(np.clip(zoom, 0.20, 1.0))
         nw = max(1, int(round(w0 * scale)))
         nh = max(1, int(round(h0 * scale)))
 
@@ -150,17 +162,20 @@ class YoloSmearDetector:
         else:
             arr = arr[None, ...]
 
-        return np.ascontiguousarray(arr, dtype=self.inp_dtype), scale, pad_x, pad_y
+        return np.ascontiguousarray(arr, dtype=self.inp_dtype), scale, pad_x, pad_y, nw, nh
 
     def warm_up(self) -> None:
         dummy = np.zeros((self.img_size, self.img_size, 3), dtype=np.uint8)
-        inp, _, _, _ = self._preprocess(dummy)
+        inp, _, _, _, _, _ = self._preprocess(dummy, zoom=1.0)
         self.interpreter.set_tensor(self.inp_idx, inp)
         self.interpreter.invoke()
 
-    def detect(self, rgb: np.ndarray, max_cells: int = 120) -> YoloDetectionResult:
+    def _run_pass(
+        self, rgb: np.ndarray, zoom: float = 1.0
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Jalankan 1 pass inferensi pada skala zoom tertentu; kembalikan (xyxy, confs, cls_ids, med_side_640)."""
         h0, w0 = rgb.shape[:2]
-        inp, scale, pad_x, pad_y = self._preprocess(rgb)
+        inp, scale, pad_x, pad_y, nw, nh = self._preprocess(rgb, zoom=zoom)
 
         self.interpreter.set_tensor(self.inp_idx, inp)
         self.interpreter.invoke()
@@ -175,20 +190,46 @@ class YoloSmearDetector:
         if float(np.min(cls_scores)) < -0.05 or float(np.max(cls_scores)) > 1.05:
             cls_scores = 1.0 / (1.0 + np.exp(-np.clip(cls_scores, -60.0, 60.0)))
 
-        cls_ids = np.argmax(cls_scores, axis=1)
-        confs = cls_scores[np.arange(len(cls_scores)), cls_ids]
+        para_scores = cls_scores[:, 0]
+        unin_scores = cls_scores[:, 1]
 
-        mask = confs >= self.conf_thresh
+        # Kalibrasi kelas minoritas (rasio BBBC041 1:34 membuat skor mentah Parasitized lebih konservatif)
+        is_para = (para_scores >= self.para_conf_thresh) & (para_scores >= unin_scores * 0.50)
+        is_unin = (~is_para) & (unin_scores >= self.conf_thresh)
+        mask = is_para | is_unin
+
+        empty = (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.int32),
+            0.0,
+        )
         if not np.any(mask):
-            return YoloDetectionResult(cells=[], candidates_found=0, truncated=False)
+            return empty
 
         boxes_cxcywh = boxes_cxcywh[mask]
-        confs = confs[mask]
-        cls_ids = cls_ids[mask]
+        cls_ids = np.where(is_para[mask], 0, 1).astype(np.int32)
+        confs = np.where(cls_ids == 0, para_scores[mask], unin_scores[mask]).astype(np.float32)
 
-        # Deteksi otomatis apakah koordinat ternormalisasi [0..1] atau sudah skala piksel [0..img_size]
         if float(np.max(boxes_cxcywh)) <= 2.0:
             boxes_cxcywh *= float(self.img_size)
+
+        # Abaikan anchor palsu yang pusatnya jatuh di area padding abu-abu luar gambar
+        cx_640, cy_640 = boxes_cxcywh[:, 0], boxes_cxcywh[:, 1]
+        in_fov = (
+            (cx_640 >= pad_x + 2)
+            & (cx_640 <= pad_x + nw - 2)
+            & (cy_640 >= pad_y + 2)
+            & (cy_640 <= pad_y + nh - 2)
+        )
+        if not np.any(in_fov):
+            return empty
+
+        boxes_cxcywh = boxes_cxcywh[in_fov]
+        confs = confs[in_fov]
+        cls_ids = cls_ids[in_fov]
+
+        med_side_640 = float(np.median(0.5 * (boxes_cxcywh[:, 2] + boxes_cxcywh[:, 3])))
 
         x1 = (boxes_cxcywh[:, 0] - boxes_cxcywh[:, 2] * 0.5 - pad_x) / scale
         y1 = (boxes_cxcywh[:, 1] - boxes_cxcywh[:, 3] * 0.5 - pad_y) / scale
@@ -202,26 +243,47 @@ class YoloSmearDetector:
 
         valid = ((x2 - x1) >= 6.0) & ((y2 - y1) >= 6.0)
         if not np.any(valid):
-            return YoloDetectionResult(cells=[], candidates_found=0, truncated=False)
+            return empty
 
         xyxy = np.stack([x1[valid], y1[valid], x2[valid], y2[valid]], axis=1)
-        confs = confs[valid]
-        cls_ids = cls_ids[valid]
+        xyxy, confs, cls_ids = _class_agnostic_nms(xyxy, confs[valid], cls_ids[valid], self.iou_thresh)
+        return xyxy, confs, cls_ids, med_side_640
 
-        xyxy, confs, cls_ids = _class_agnostic_nms(xyxy, confs, cls_ids, self.iou_thresh)
+    def detect(self, rgb: np.ndarray, max_cells: int = 120) -> YoloDetectionResult:
+        h0, w0 = rgb.shape[:2]
+
+        # Pass 1: skala penuh 640x640
+        xyxy, confs, cls_ids, med_side_640 = self._run_pass(rgb, zoom=1.0)
+
+        # Auto-Scale Calibration:
+        # Bila gambar merupakan crop zoom dekat (diameter sel > 54px di kanvas 640, padahal BBBC041 ~40px)
+        # atau deteksi kosong karena sel terlalu raksasa, jalankan pass terkalibrasi pada skala ~40px!
+        if len(xyxy) == 0:
+            xyxy2, confs2, cls_ids2, _ = self._run_pass(rgb, zoom=0.42)
+            if len(xyxy2) > 0:
+                xyxy, confs, cls_ids = xyxy2, confs2, cls_ids2
+        elif med_side_640 > 54.0:
+            opt_zoom = float(np.clip(TARGET_TRAINING_CELL_PX / med_side_640, 0.28, 0.75))
+            xyxy2, confs2, cls_ids2, _ = self._run_pass(rgb, zoom=opt_zoom)
+            if len(xyxy2) > 0:
+                # Gabungkan deteksi skala terkalibrasi (utama) dengan skala penuh melalui NMS
+                all_boxes = np.concatenate([xyxy2, xyxy], axis=0)
+                # Beri sedikit prioritas pada skala terkalibrasi yang sesuai distribusi training BBBC041
+                all_confs = np.concatenate([np.minimum(1.0, confs2 * 1.05), confs * 0.92], axis=0)
+                all_cls = np.concatenate([cls_ids2, cls_ids], axis=0)
+                xyxy, confs, cls_ids = _class_agnostic_nms(all_boxes, all_confs, all_cls, self.iou_thresh)
+
         found = int(len(xyxy))
         if found == 0:
             return YoloDetectionResult(cells=[], candidates_found=0, truncated=False)
 
         truncated = found > max_cells
         if truncated:
-            # Utamakan sel Parasitized (cls 0) lalu confidence tertinggi agar parasit tidak pernah terpotong
             priority = np.lexsort((-confs, cls_ids))[:max_cells]
             xyxy = xyxy[priority]
             confs = confs[priority]
             cls_ids = cls_ids[priority]
 
-        # Urutkan nomor sel dari atas ke bawah, kiri ke kanan
         bh = xyxy[:, 3] - xyxy[:, 1]
         band = max(8.0, float(np.median(bh)) * 0.75)
         cy = (xyxy[:, 1] + xyxy[:, 3]) * 0.5
@@ -243,11 +305,9 @@ class YoloSmearDetector:
             conf_01 = float(np.clip(confs[idx], 0.0, 1.0))
             if c_id == 0:
                 label = "Parasitized"
-                # Petakan ke rentang [0.0, 0.49] agar konsisten dengan konvensi < 0.5 = Parasitized
                 raw_sig = float(np.clip(0.5 * (1.0 - conf_01), 0.0, 0.49))
             else:
                 label = "Uninfected"
-                # Petakan ke rentang [0.50, 1.0] agar konsisten dengan konvensi >= 0.5 = Uninfected
                 raw_sig = float(np.clip(0.5 + 0.5 * conf_01, 0.50, 1.0))
 
             cells.append(

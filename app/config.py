@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     # smear mode (multi-cell YOLOv8n + fallback Watershed)
     yolo_conf_threshold: float = Field(0.25, ge=0.05, le=0.95)
+    yolo_para_conf_threshold: float = Field(0.16, ge=0.05, le=0.95)
     yolo_iou_threshold: float = Field(0.45, ge=0.10, le=0.90)
     max_smear_cells: int = Field(120, ge=1, le=500)
     smear_max_side: int = Field(1024, ge=320)
