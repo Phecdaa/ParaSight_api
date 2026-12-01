@@ -1,5 +1,5 @@
 # ============================================================
-# Stage 1: Builder (konversi .keras -> .tflite ringan + verifikasi akurasi)
+# Stage 1: Builder (konversi .keras -> .tflite ringan + siapkan direktori models/)
 # ============================================================
 FROM python:3.11-slim AS builder
 
@@ -12,14 +12,16 @@ RUN pip install --no-cache-dir --upgrade pip && \
       ai-edge-litert \
       numpy
 
-COPY models/malaria_model.keras /build/models/malaria_model.keras
+COPY models/ /build/models/
 COPY scripts/convert_to_litert.py /build/scripts/convert_to_litert.py
 
-RUN python /build/scripts/convert_to_litert.py
+# Konversi malaria_model.keras -> malaria_backbone.tflite + head_weights.npz,
+# lalu hapus file .keras besar agar hanya file ringan (.tflite & .npz, termasuk malaria_yolo.tflite) yang ikut ke runtime
+RUN python /build/scripts/convert_to_litert.py && rm -f /build/models/*.keras
 
 
 # ============================================================
-# Stage 2: Runtime ringan (~95 MB RAM, TANPA TensorFlow!)
+# Stage 2: Runtime ringan (< 140 MB RAM untuk Dual-Model LiteRT, TANPA TensorFlow!)
 # ============================================================
 FROM python:3.11-slim AS runtime
 
@@ -48,8 +50,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements-runtime.txt
 
 COPY --chown=user app $HOME/app/app
-COPY --from=builder --chown=user /build/models/malaria_backbone.tflite $HOME/app/models/malaria_backbone.tflite
-COPY --from=builder --chown=user /build/models/head_weights.npz $HOME/app/models/head_weights.npz
+COPY --from=builder --chown=user /build/models/ $HOME/app/models/
 
 USER user
 

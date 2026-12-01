@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+from PIL import Image
 
 from app.config import Settings
 from app.errors import AppError
@@ -13,6 +14,7 @@ from app.gradcam import compute_cam_from_features, overlay_gradcam
 from app.services.annotation import draw_annotations
 from app.services.image_utils import encode_data_uri
 from app.services.segmentation import segment_cells
+from app.services.yolo_detector import YoloSmearDetector
 
 logger = logging.getLogger(__name__)
 
@@ -126,11 +128,11 @@ def load_model(settings: Settings) -> Any:
     head_path = settings.model_path.with_name("head_weights.npz")
 
     if tflite_path.exists() and head_path.exists():
-        logger.info("Menggunakan engine ringan LiteRT: %s", tflite_path)
+        logger.info("Menggunakan engine ringan LiteRT (Single-Cell): %s", tflite_path)
         return _LiteRTBackend(tflite_path, head_path)
 
     if settings.model_path.exists():
-        logger.info("Menggunakan engine Keras: %s", settings.model_path)
+        logger.info("Menggunakan engine Keras (Single-Cell): %s", settings.model_path)
         return _KerasBackend(settings.model_path, settings.last_conv_layer_name)
 
     raise FileNotFoundError(
@@ -143,12 +145,34 @@ class MalariaInferenceService:
         self.backend = backend
         self.settings = settings
         self._lock = threading.Lock()
+        self._yolo_lock = threading.Lock()
+        self.yolo_detector: Optional[YoloSmearDetector] = None
+
+        if settings.yolo_model_path.exists():
+            try:
+                logger.info("Memuat detektor multi-sel YOLOv8n LiteRT: %s", settings.yolo_model_path)
+                self.yolo_detector = YoloSmearDetector(
+                    settings.yolo_model_path,
+                    conf_thresh=settings.yolo_conf_threshold,
+                    iou_thresh=settings.yolo_iou_threshold,
+                )
+            except Exception:
+                logger.exception("Gagal memuat malaria_yolo.tflite; fallback ke segmentasi OpenCV")
+                self.yolo_detector = None
+        else:
+            logger.info(
+                "File %s belum tersedia; mode multi-sel menggunakan fallback OpenCV Watershed.",
+                settings.yolo_model_path,
+            )
 
     def warm_up(self) -> None:
         size = self.settings.input_size
         dummy = np.zeros((size, size, 3), dtype=np.uint8)
         with self._lock:
             self.backend.extract_one(dummy)
+        if self.yolo_detector is not None:
+            with self._yolo_lock:
+                self.yolo_detector.warm_up()
 
     def _classify(self, raw: float) -> tuple[str, float]:
         if raw < self.settings.threshold:
@@ -182,12 +206,108 @@ class MalariaInferenceService:
             gradcam_base64=gradcam_b64,
         )
 
-    # smear mode
-    def analyze_smear(self, rgb: np.ndarray) -> SmearResult:
+    def _analyze_smear_yolo(self, rgb: np.ndarray) -> SmearResult:
         s = self.settings
         h, w = rgb.shape[:2]
 
-        # 1. Segmentasi sel
+        try:
+            with self._yolo_lock:
+                det = self.yolo_detector.detect(rgb, max_cells=s.max_smear_cells)  # type: ignore[union-attr]
+        except Exception:
+            logger.exception("Deteksi YOLOv8n gagal")
+            raise AppError(500, "INFERENCE_FAILED", "Gagal menjalankan deteksi multi-sel YOLOv8n.")
+
+        if not det.cells:
+            return SmearResult(
+                image_width=w,
+                image_height=h,
+                total_cells=0,
+                parasitized_count=0,
+                uninfected_count=0,
+                parasitemia_rate=0.0,
+                annotated_image_base64=encode_data_uri(rgb, "JPEG"),
+                message=(
+                    "Tidak ada sel darah merah yang terdeteksi. Pastikan gambar berupa foto mikroskopis "
+                    "apusan darah yang fokus."
+                ),
+            )
+
+        preds: list[CellPrediction] = [
+            CellPrediction(
+                index=i,
+                bbox=list(c.bbox),
+                prediction=c.prediction,
+                confidence=c.confidence,
+                raw_sigmoid=c.raw_sigmoid,
+                threshold=s.threshold,
+            )
+            for i, c in enumerate(det.cells, start=1)
+        ]
+
+        # Grad-CAM untuk sel prioritas (sel Parasitized diutamakan)
+        para = sorted(
+            (i for i, p in enumerate(preds) if p.prediction == "Parasitized"),
+            key=lambda i: -preds[i].confidence,
+        )
+        unin = sorted(
+            (i for i, p in enumerate(preds) if p.prediction == "Uninfected"),
+            key=lambda i: preds[i].confidence,
+        )
+        selected = (para + unin)[: s.smear_gradcam_max_cells]
+        for idx_cell in selected:
+            try:
+                x1, y1, x2, y2 = preds[idx_cell].bbox
+                patch = rgb[y1:y2, x1:x2]
+                if patch.size == 0:
+                    continue
+                crop_224 = np.asarray(
+                    Image.fromarray(patch).resize((s.input_size, s.input_size), Image.BILINEAR),
+                    dtype=np.uint8,
+                )
+                with self._lock:
+                    _, conv_out = self.backend.extract_one(crop_224)
+                hm = compute_cam_from_features(
+                    conv_out,
+                    self.backend.kernel_1d,
+                    raw_prob=preds[idx_cell].raw_sigmoid,
+                    threshold=s.threshold,
+                )
+                ov = overlay_gradcam(crop_224, hm, alpha=s.gradcam_alpha)
+                preds[idx_cell].gradcam_base64 = encode_data_uri(ov, "PNG")
+            except Exception:
+                logger.exception("Grad-CAM gagal untuk sel YOLO #%d", preds[idx_cell].index)
+
+        total = len(preds)
+        n_para = len(para)
+        annotated = draw_annotations(rgb, [(p.index, tuple(p.bbox), p.prediction) for p in preds])
+
+        return SmearResult(
+            image_width=w,
+            image_height=h,
+            total_cells=total,
+            parasitized_count=n_para,
+            uninfected_count=total - n_para,
+            parasitemia_rate=round(n_para / total * 100.0, 2) if total else 0.0,
+            annotated_image_base64=encode_data_uri(annotated, "JPEG"),
+            cells=preds,
+            cells_truncated=det.truncated,
+            message=(
+                f"Terdeteksi {det.candidates_found} sel; ditampilkan {total} sel "
+                f"(batas max_smear_cells={s.max_smear_cells})."
+                if det.truncated
+                else None
+            ),
+        )
+
+    # smear mode
+    def analyze_smear(self, rgb: np.ndarray) -> SmearResult:
+        if self.yolo_detector is not None:
+            return self._analyze_smear_yolo(rgb)
+
+        s = self.settings
+        h, w = rgb.shape[:2]
+
+        # Fallback: Segmentasi OpenCV Watershed jika malaria_yolo.tflite belum tersedia
         try:
             seg = segment_cells(rgb, s)
         except Exception:
@@ -209,7 +329,6 @@ class MalariaInferenceService:
                 ),
             )
 
-        # 2. Klasifikasi tiap sel & simpan peta fitur konvolusi untuk Grad-CAM instan
         preds: list[CellPrediction] = []
         conv_maps: list[np.ndarray] = []
         try:
@@ -233,7 +352,6 @@ class MalariaInferenceService:
             logger.exception("Inferensi multi-sel gagal")
             raise AppError(500, "INFERENCE_FAILED", "Terjadi kesalahan saat menjalankan prediksi.")
 
-        # 3. Buat Grad-CAM untuk sel prioritas langsung dari conv_maps (0 ekstra model pass!)
         para = sorted(
             (i for i, p in enumerate(preds) if p.prediction == "Parasitized"),
             key=lambda i: -preds[i].confidence,
@@ -257,7 +375,6 @@ class MalariaInferenceService:
                 logger.exception("Grad-CAM gagal untuk sel #%d", preds[idx_cell].index)
         del conv_maps
 
-        # 4. Statistik + gambar anotasi
         total = len(preds)
         n_para = len(para)
         annotated = draw_annotations(rgb, [(p.index, tuple(p.bbox), p.prediction) for p in preds])

@@ -12,9 +12,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "ParaSight Malaria Detection API"
-    app_version: str = "0.3.0"
+    app_version: str = "0.4.0"
 
     model_path: Path = BASE_DIR / "models" / "malaria_model.keras"
+    yolo_model_path: Path = BASE_DIR / "models" / "malaria_yolo.tflite"
     last_conv_layer_name: str = "out_relu"
     gradcam_alpha: float = 0.4
 
@@ -22,8 +23,10 @@ class Settings(BaseSettings):
     max_upload_mb: int = 5
     input_size: int = 224
 
-    # smear mode (multi-cell)
-    max_smear_cells: int = Field(40, ge=1, le=500)
+    # smear mode (multi-cell YOLOv8n + fallback Watershed)
+    yolo_conf_threshold: float = Field(0.25, ge=0.05, le=0.95)
+    yolo_iou_threshold: float = Field(0.45, ge=0.10, le=0.90)
+    max_smear_cells: int = Field(120, ge=1, le=500)
     smear_max_side: int = Field(1024, ge=320)
     smear_batch_size: int = Field(16, ge=1, le=128)
     smear_gradcam_max_cells: int = Field(8, ge=0, le=100)

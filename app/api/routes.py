@@ -25,11 +25,18 @@ VALID_MODES = ("single", "smear")
 
 @router.get("/")
 async def root(request: Request):
-    loaded = getattr(request.app.state, "inference_service", None) is not None
+    svc = getattr(request.app.state, "inference_service", None)
+    loaded = svc is not None
+    smear_engine = (
+        "yolov8n-litert"
+        if (svc is not None and getattr(svc, "yolo_detector", None) is not None)
+        else "watershed-fallback"
+    )
     return {
         "service": "ParaSight Malaria Detection API",
         "status": "ok",
         "model_loaded": loaded,
+        "smear_engine": smear_engine,
         "docs": "/docs",
     }
 
