@@ -1,9 +1,14 @@
 FROM python:3.11-slim
 
-# Library sistem yang dibutuhkan oleh opencv-python-headless & tensorflow-cpu
+# Library sistem yang dibutuhkan oleh OpenCV (aarch64/x86_64) & TensorFlow
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libgomp1 \
+    libxcb1 \
+    libgl1 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Hugging Face Spaces menjalankan container menggunakan non-root user (UID 1000)
