@@ -26,6 +26,48 @@ class YoloDetectionResult:
     truncated: bool
 
 
+def normalize_brightfield_smear(rgb: np.ndarray) -> np.ndarray:
+    """
+    Normalisasi kecerahan & white-balance foto mikroskop yang redup/underexposed
+    (mis. latar abu-coklat RGB ~145) agar sesuai distribusi brightfield dataset BBBC041 & NIH
+    (latar plasma putih-terang RGB ~232, 232, 236).
+    """
+    h, w = rgb.shape[:2]
+    cy0, cy1 = h // 6, max(h // 6 + 1, (5 * h) // 6)
+    cx0, cx1 = w // 6, max(w // 6 + 1, (5 * w) // 6)
+    center = rgb[cy0:cy1, cx0:cx1]
+
+    # Abaikan gambar berlatar hitam pekat (bukan brightfield)
+    p90 = np.percentile(center.reshape(-1, 3), 90, axis=0).astype(np.float32)
+    if float(p90.min()) < 75.0:
+        return rgb
+
+    target = np.array([232.0, 232.0, 236.0], dtype=np.float32)
+    gain = np.clip(target / np.maximum(p90, 1.0), 0.90, 1.85)
+    if float(np.max(np.abs(gain - 1.0))) < 0.04:
+        return rgb
+
+    return np.clip(rgb.astype(np.float32) * gain[None, None, :], 0.0, 255.0).astype(np.uint8)
+
+
+def compute_giemsa_chromatin_mask(rgb_norm: np.ndarray, rbc_med_g: float) -> np.ndarray:
+    """
+    Deteksi piksel kromatin parasit Plasmodium pada pewarnaan Giemsa (mencakup rona
+    biru-ungu maupun magenta-ungu) dengan membandingkan penurunan kanal Hijau terhadap
+    median sitoplasma eritrosit sehat (rbc_med_g) serta dominasi kanal Biru-Ungu (B - G).
+    Tahan terhadap bayangan tumpukan eritrosit sehat (yang tetap kemerahan dengan B - G kecil).
+    """
+    f = rgb_norm.astype(np.float32)
+    r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+
+    g_drop = rbc_med_g - g
+    bg_diff = b - g
+    br_diff = b - r
+
+    mask = (g_drop >= 40.0) & (bg_diff >= 22.0) & (br_diff >= -30.0) & (g <= 150.0)
+    return mask.astype(np.uint8) * 255
+
+
 def _iou_with_one(box: np.ndarray, others: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     xx1 = np.maximum(box[0], others[:, 0])
     yy1 = np.maximum(box[1], others[:, 1])
@@ -50,13 +92,11 @@ def _class_agnostic_nms(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     NMS lintas kelas agar 1 sel fisik tidak mendapat 2 kotak ganda.
-    Prioritaskan deteksi Parasitized (cls 0) bila ada kandidat tumpang tindih pada sel yang sama,
-    sehingga kotak Uninfected tidak menelan deteksi parasit akibat ketimpangan jumlah sampel 1:34.
+    Prioritaskan deteksi Parasitized (cls 0) bila ada kandidat tumpang tindih pada sel yang sama.
     """
     if len(boxes) == 0:
         return boxes, scores, cls_ids
 
-    # Beri sedikit bobot urut bagi kelas Parasitized agar tidak tertindih kotak Uninfected saat skor berdekatan
     effective_rank = np.where(cls_ids == 0, scores + 0.15, scores)
     order = np.argsort(-effective_rank)
 
@@ -105,9 +145,7 @@ def _class_agnostic_nms(
 class YoloSmearDetector:
     """
     Detektor multi-sel ringan berbasis YOLOv8n LiteRT (.tflite).
-    Dilengkapi Auto-Scale Calibration: jika pengguna mengunggah potongan gambar zoom dekat
-    (ukuran sel >> 40px pada kanvas 640), detektor otomatis menyesuaikan skala zoom agar diameter
-    sel cocok persis dengan skala pelatihan BBBC041 (~40px).
+    Dilengkapi Brightfield Exposure Normalization + Auto-Scale Calibration (~40px target).
     """
 
     def __init__(
@@ -173,7 +211,6 @@ class YoloSmearDetector:
     def _run_pass(
         self, rgb: np.ndarray, zoom: float = 1.0
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        """Jalankan 1 pass inferensi pada skala zoom tertentu; kembalikan (xyxy, confs, cls_ids, med_side_640)."""
         h0, w0 = rgb.shape[:2]
         inp, scale, pad_x, pad_y, nw, nh = self._preprocess(rgb, zoom=zoom)
 
@@ -193,7 +230,6 @@ class YoloSmearDetector:
         para_scores = cls_scores[:, 0]
         unin_scores = cls_scores[:, 1]
 
-        # Kalibrasi kelas minoritas (rasio BBBC041 1:34 membuat skor mentah Parasitized lebih konservatif)
         is_para = (para_scores >= self.para_conf_thresh) & (para_scores >= unin_scores * 0.50)
         is_unin = (~is_para) & (unin_scores >= self.conf_thresh)
         mask = is_para | is_unin
@@ -214,7 +250,6 @@ class YoloSmearDetector:
         if float(np.max(boxes_cxcywh)) <= 2.0:
             boxes_cxcywh *= float(self.img_size)
 
-        # Abaikan anchor palsu yang pusatnya jatuh di area padding abu-abu luar gambar
         cx_640, cy_640 = boxes_cxcywh[:, 0], boxes_cxcywh[:, 1]
         in_fov = (
             (cx_640 >= pad_x + 2)
@@ -249,26 +284,22 @@ class YoloSmearDetector:
         xyxy, confs, cls_ids = _class_agnostic_nms(xyxy, confs[valid], cls_ids[valid], self.iou_thresh)
         return xyxy, confs, cls_ids, med_side_640
 
-    def detect(self, rgb: np.ndarray, max_cells: int = 120) -> YoloDetectionResult:
-        h0, w0 = rgb.shape[:2]
+    def detect(self, rgb_norm: np.ndarray, max_cells: int = 120) -> YoloDetectionResult:
+        h0, w0 = rgb_norm.shape[:2]
 
         # Pass 1: skala penuh 640x640
-        xyxy, confs, cls_ids, med_side_640 = self._run_pass(rgb, zoom=1.0)
+        xyxy, confs, cls_ids, med_side_640 = self._run_pass(rgb_norm, zoom=1.0)
 
-        # Auto-Scale Calibration:
-        # Bila gambar merupakan crop zoom dekat (diameter sel > 54px di kanvas 640, padahal BBBC041 ~40px)
-        # atau deteksi kosong karena sel terlalu raksasa, jalankan pass terkalibrasi pada skala ~40px!
+        # Auto-Scale Calibration untuk foto crop zoom dekat
         if len(xyxy) == 0:
-            xyxy2, confs2, cls_ids2, _ = self._run_pass(rgb, zoom=0.42)
+            xyxy2, confs2, cls_ids2, _ = self._run_pass(rgb_norm, zoom=0.42)
             if len(xyxy2) > 0:
                 xyxy, confs, cls_ids = xyxy2, confs2, cls_ids2
         elif med_side_640 > 54.0:
             opt_zoom = float(np.clip(TARGET_TRAINING_CELL_PX / med_side_640, 0.28, 0.75))
-            xyxy2, confs2, cls_ids2, _ = self._run_pass(rgb, zoom=opt_zoom)
+            xyxy2, confs2, cls_ids2, _ = self._run_pass(rgb_norm, zoom=opt_zoom)
             if len(xyxy2) > 0:
-                # Gabungkan deteksi skala terkalibrasi (utama) dengan skala penuh melalui NMS
                 all_boxes = np.concatenate([xyxy2, xyxy], axis=0)
-                # Beri sedikit prioritas pada skala terkalibrasi yang sesuai distribusi training BBBC041
                 all_confs = np.concatenate([np.minimum(1.0, confs2 * 1.05), confs * 0.92], axis=0)
                 all_cls = np.concatenate([cls_ids2, cls_ids], axis=0)
                 xyxy, confs, cls_ids = _class_agnostic_nms(all_boxes, all_confs, all_cls, self.iou_thresh)
