@@ -13,9 +13,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-CORE_RATIO = 0.52
-MIN_FILL_RATIO = 0.40
-REL_AREA_MIN, REL_AREA_MAX = 0.35, 2.25
+CORE_RATIO = 0.48
+MIN_FILL_RATIO = 0.52
+REL_AREA_MIN, REL_AREA_MAX = 0.42, 1.65
 
 
 @dataclass
@@ -36,21 +36,25 @@ def _empty() -> SegmentationResult:
     return SegmentationResult(cells=[], candidates_found=0, truncated=False)
 
 
-def _build_fov_and_binary_mask(gray: np.ndarray, kernel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _build_fov_and_binary_mask(rgb: np.ndarray, kernel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """
-    Buat mask biner sel sekaligus mengabaikan vignette hitam di tepi lensa mikroskop.
-    Mendukung apusan darah berlatar terang (standar Giemsa) maupun berlatar gelap.
+    Buat mask biner sel menggunakan kombinasi Green-channel (sangat sensitif terhadap
+    pewarnaan Giemsa & sitoplasma sel parasit yang pucat) + jarak warna CIELAB terhadap
+    latar plasma, sambil mengabaikan vignette hitam di tepi lensa mikroskop.
     """
-    h, w = gray.shape
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    h, w = rgb.shape[:2]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    green = rgb[:, :, 1]
+    blur_gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    blur_g = cv2.GaussianBlur(green, (5, 5), 0)
 
     cy0, cy1 = h // 4, max(h // 4 + 1, (3 * h) // 4)
     cx0, cx1 = w // 4, max(w // 4 + 1, (3 * w) // 4)
-    center_p75 = float(np.percentile(blur[cy0:cy1, cx0:cx1], 75))
+    center_p75 = float(np.percentile(blur_gray[cy0:cy1, cx0:cx1], 75))
 
     fov = np.full((h, w), 255, dtype=np.uint8)
     if center_p75 > 110.0:
-        dark = (blur < 40).astype(np.uint8)
+        dark = (blur_gray < 40).astype(np.uint8)
         n_lbl, lbl = cv2.connectedComponents(dark)
         if n_lbl > 1:
             border_labels = np.unique(
@@ -62,16 +66,32 @@ def _build_fov_and_binary_mask(gray: np.ndarray, kernel: np.ndarray) -> tuple[np
                 fov[vignette] = 0
                 fov = cv2.erode(fov, kernel, iterations=2)
 
-        valid_px = blur[fov > 0]
-        if valid_px.size < 64:
-            return np.zeros_like(gray), fov
+        valid_g = blur_g[fov > 0]
+        if valid_g.size < 64:
+            return np.zeros((h, w), dtype=np.uint8), fov
 
-        otsu_val, _ = cv2.threshold(
-            valid_px.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        # 1. Otsu pada Green channel (jauh lebih kontras untuk eritrosit & parasit Giemsa)
+        otsu_g, _ = cv2.threshold(
+            valid_g.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
         )
-        mask = np.where((blur <= otsu_val) & (fov > 0), 255, 0).astype(np.uint8)
+        mask_g = (blur_g <= min(250.0, float(otsu_g) + 3.0)) & (fov > 0)
+
+        # 2. Jarak warna CIELAB terhadap latar plasma agar sel parasit ber-sitoplasma pucat tetap tertangkap
+        lab = cv2.cvtColor(cv2.GaussianBlur(rgb, (5, 5), 0), cv2.COLOR_RGB2LAB).astype(np.float32)
+        bg_mask = (~mask_g) & (fov > 0)
+        if np.count_nonzero(bg_mask) >= 64:
+            bg_lab = np.median(lab[bg_mask], axis=0)
+            dist_lab = np.linalg.norm(lab - bg_lab[None, None, :], axis=2)
+            dist_u8 = np.clip(dist_lab * 2.5, 0, 255).astype(np.uint8)
+            otsu_d, _ = cv2.threshold(
+                dist_u8[fov > 0].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            )
+            mask_lab = (dist_u8 >= max(12.0, float(otsu_d) * 0.88)) & (fov > 0)
+            mask = np.where(mask_g | mask_lab, 255, 0).astype(np.uint8)
+        else:
+            mask = np.where(mask_g, 255, 0).astype(np.uint8)
     else:
-        _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        _, mask = cv2.threshold(blur_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         if np.count_nonzero(mask) / (h * w) > 0.75:
             mask = cv2.bitwise_not(mask)
 
@@ -99,8 +119,8 @@ def _fill_cell_holes(mask: np.ndarray, max_hole_area: float) -> np.ndarray:
 
 def _white_balance_for_nih(rgb: np.ndarray, bg_color: np.ndarray) -> np.ndarray:
     """
-    Normalisasi white-balance pencahayaan mikroskop (mis. lampu LED kebiruan/kekuningan)
-    agar rona sitoplasma sel sesuai distribusi dataset pelatihan NIH (latar putih netral).
+    Normalisasi white-balance pencahayaan mikroskop agar rona sitoplasma sel sesuai
+    distribusi dataset pelatihan NIH (latar putih netral).
     """
     bg_f = bg_color.astype(np.float32)
     if float(bg_f.min()) < 115.0:
@@ -142,11 +162,6 @@ def _make_crop(
     bg_color: np.ndarray,
     out_size: int,
 ) -> np.ndarray:
-    """
-    Potong sel persis mengikuti format dataset NIH cell_images:
-    - Tanpa halo latar putih di sekeliling tepi sel (cell_labels sudah di-intersect dengan filled > 0)
-    - Tight bounding box langsung di-resize bilinear ke (224, 224) sama seperti decode_image & train.py
-    """
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = box
     bw, bh = x1 - x0 + 1, y1 - y0 + 1
@@ -160,7 +175,6 @@ def _make_crop(
     fill = np.zeros(3, np.uint8) if mode == "black" else bg_color
     if mode != "keep":
         region = cell_labels[cy0:cy1, cx0:cx1] == label
-        # Erosi halus 1px bila sel cukup besar untuk membuang piksel transisi latar putih di pinggir
         if min(bw, bh) >= 48:
             region_u8 = cv2.erode(
                 region.astype(np.uint8),
@@ -189,7 +203,7 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
     k = max(3, int(round(min(h, w) / 220))) | 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
 
-    mask, fov = _build_fov_and_binary_mask(gray, kernel)
+    mask, fov = _build_fov_and_binary_mask(rgb, kernel)
     if np.count_nonzero(mask) == 0:
         return _empty()
 
@@ -203,7 +217,7 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
 
     # Tahap 1: estimasi kasar radius tipikal sel (r_typ)
     dist = cv2.distanceTransform(filled, cv2.DIST_L2, 5)
-    win_coarse = max(7, int(round(min(h, w) / 32))) | 1
+    win_coarse = max(7, int(round(min(h, w) / 36))) | 1
     local_max1 = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (win_coarse, win_coarse)))
     peaks = dist[(dist == local_max1) & (dist > 2.0)]
     if peaks.size:
@@ -215,13 +229,13 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
     if r_typ <= 1.5:
         return _empty()
 
-    # Tahap 2: jendela skala adaptif berbasis r_typ agar 1 sel lonjong tidak terbelah dua
-    win_adapt = max(7, int(round(1.25 * r_typ))) | 1
+    # Tahap 2: jendela pemisah 0.85 * r_typ agar pasangan sel bertumpuk tetap terbelah menjadi 2 sel
+    win_adapt = max(7, int(round(0.85 * r_typ))) | 1
     local_max2 = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (win_adapt, win_adapt)))
     seed_peaks = ((dist == local_max2) & (dist >= CORE_RATIO * r_typ)).astype(np.uint8) * 255
     core = cv2.dilate(
         seed_peaks,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(0.45 * r_typ)) | 1),) * 2),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(0.32 * r_typ)) | 1),) * 2),
     )
     core = cv2.bitwise_and(core, filled)
 
@@ -229,7 +243,7 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
     if n_core <= 1:
         return _empty()
 
-    # Watershed dibatasi ketat di dalam kontur sel (filled > 0) agar tidak melebar ke latar putih
+    # Watershed memisahkan sel bersentuhan
     try:
         markers = core_lbl.astype(np.int32) + 1
         sure_bg = cv2.dilate(filled, kernel)
@@ -240,7 +254,6 @@ def segment_cells(rgb: np.ndarray, s: "Settings") -> SegmentationResult:
         _, lbl = cv2.connectedComponents(filled)
         markers = np.where(lbl > 0, lbl + 1, 1).astype(np.int32)
 
-    # PENTING: potong batas watershed dengan mask sel asli (filled > 0) agar bebas halo latar putih!
     cell_labels = np.where((markers >= 2) & (filled > 0), markers, 0).astype(np.int32)
 
     boxes = _label_boxes(cell_labels)
