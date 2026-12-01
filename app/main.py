@@ -5,18 +5,10 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import logging
 from contextlib import asynccontextmanager
 
-import tensorflow as tf
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-
-# Batasi jumlah thread TensorFlow agar hemat RAM di container serverless (Leapcell/Render)
-try:
-    tf.config.threading.set_intra_op_parallelism_threads(int(os.getenv("TF_INTRA_THREADS", "2")))
-    tf.config.threading.set_inter_op_parallelism_threads(int(os.getenv("TF_INTER_THREADS", "1")))
-except RuntimeError:
-    pass
 
 from app.api.routes import router
 from app.config import get_settings
@@ -33,9 +25,9 @@ settings = get_settings()
 async def lifespan(app: FastAPI):
     app.state.inference_service = None
     try:
-        logger.info("Memuat model dari %s ...", settings.model_path)
-        model = load_model(settings)
-        service = MalariaInferenceService(model, settings)
+        logger.info("Memuat model (acuan path: %s) ...", settings.model_path)
+        backend = load_model(settings)
+        service = MalariaInferenceService(backend, settings)
         try:
             service.warm_up()
         except Exception:

@@ -1,14 +1,15 @@
 import logging
+import os
 import threading
 from dataclasses import dataclass, field
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional
 
 import numpy as np
-import tensorflow as tf
 
 from app.config import Settings
 from app.errors import AppError
-from app.gradcam import compute_gradcam_batch, get_gradcam_bundle, overlay_gradcam
+from app.gradcam import compute_cam_from_features, overlay_gradcam
 from app.services.annotation import draw_annotations
 from app.services.image_utils import encode_data_uri
 from app.services.segmentation import segment_cells
@@ -59,73 +60,114 @@ class SmearResult:
     mode: str = "smear"
 
 
-def load_model(settings: Settings) -> tf.keras.Model:
-    path = settings.model_path
-    if not path.exists():
-        raise FileNotFoundError(f"File model tidak ditemukan: {path}")
-    return tf.keras.models.load_model(path, compile=False)
+class _LiteRTBackend:
+    """Engine inferensi ringan berbasis LiteRT (~90 MB RAM, tanpa TensorFlow)."""
+
+    def __init__(self, tflite_path: Path, head_path: Path):
+        from ai_edge_litert.interpreter import Interpreter
+
+        threads = max(1, int(os.getenv("LITERT_THREADS", "2")))
+        self.interpreter = Interpreter(model_path=str(tflite_path), num_threads=threads)
+        self.interpreter.allocate_tensors()
+        self.inp_idx = self.interpreter.get_input_details()[0]["index"]
+        self.out_idx = self.interpreter.get_output_details()[0]["index"]
+
+        weights = np.load(head_path)
+        self.kernel_1d = weights["kernel"].astype(np.float32).reshape(-1)
+        self.bias = float(weights["bias"].reshape(-1)[0])
+
+    def extract_one(self, rgb_224: np.ndarray) -> tuple[float, np.ndarray]:
+        x = np.expand_dims(rgb_224.astype(np.float32), axis=0)
+        self.interpreter.set_tensor(self.inp_idx, x)
+        self.interpreter.invoke()
+        conv_out = self.interpreter.get_tensor(self.out_idx)[0].copy()  # (7, 7, 1280)
+        pooled = conv_out.mean(axis=(0, 1))
+        logit = float(np.dot(pooled, self.kernel_1d) + self.bias)
+        prob = float(1.0 / (1.0 + np.exp(-np.clip(logit, -60.0, 60.0))))
+        return prob, conv_out
+
+
+class _KerasBackend:
+    """Fallback engine berbasis TensorFlow/Keras (untuk eksekusi lokal dari file .keras)."""
+
+    def __init__(self, keras_path: Path, last_conv_layer_name: str):
+        import tensorflow as tf
+
+        model = tf.keras.models.load_model(keras_path, compile=False)
+        self.rescaling = next(l for l in model.layers if isinstance(l, tf.keras.layers.Rescaling))
+        try:
+            base_model = model.get_layer("mobilenetv2_1.00_224")
+        except ValueError:
+            base_model = next(
+                l for l in model.layers if isinstance(l, tf.keras.Model) and l is not model.layers[0]
+            )
+        dense = next(l for l in model.layers if isinstance(l, tf.keras.layers.Dense))
+        kernel, bias = dense.get_weights()
+        self.kernel_1d = kernel.astype(np.float32).reshape(-1)
+        self.bias = float(bias.reshape(-1)[0])
+
+        conv_output = base_model.get_layer(last_conv_layer_name).output
+        self.extractor = tf.keras.Model(inputs=base_model.inputs, outputs=conv_output)
+
+    def extract_one(self, rgb_224: np.ndarray) -> tuple[float, np.ndarray]:
+        x = np.expand_dims(rgb_224.astype(np.float32), axis=0)
+        x = self.rescaling(x)
+        out = self.extractor(x, training=False)
+        conv_tensor = out[0] if isinstance(out, (list, tuple)) else out
+        conv_out = np.asarray(conv_tensor, dtype=np.float32)[0]
+        pooled = conv_out.mean(axis=(0, 1))
+        logit = float(np.dot(pooled, self.kernel_1d) + self.bias)
+        prob = float(1.0 / (1.0 + np.exp(-np.clip(logit, -60.0, 60.0))))
+        return prob, conv_out
+
+
+def load_model(settings: Settings) -> Any:
+    tflite_path = settings.model_path.with_name("malaria_backbone.tflite")
+    head_path = settings.model_path.with_name("head_weights.npz")
+
+    if tflite_path.exists() and head_path.exists():
+        logger.info("Menggunakan engine ringan LiteRT: %s", tflite_path)
+        return _LiteRTBackend(tflite_path, head_path)
+
+    if settings.model_path.exists():
+        logger.info("Menggunakan engine Keras: %s", settings.model_path)
+        return _KerasBackend(settings.model_path, settings.last_conv_layer_name)
+
+    raise FileNotFoundError(
+        f"Model tidak ditemukan baik di {tflite_path} maupun {settings.model_path}"
+    )
 
 
 class MalariaInferenceService:
-    def __init__(self, model: tf.keras.Model, settings: Settings):
-        self.model = model
+    def __init__(self, backend: Any, settings: Settings):
+        self.backend = backend
         self.settings = settings
         self._lock = threading.Lock()
-        self.gradcam_bundle = get_gradcam_bundle(model, settings.last_conv_layer_name)
 
     def warm_up(self) -> None:
         size = self.settings.input_size
-        dummy = np.zeros((1, size, size, 3), dtype=np.uint8)
-        self._forward(dummy)
+        dummy = np.zeros((size, size, 3), dtype=np.uint8)
         with self._lock:
-            compute_gradcam_batch(
-                dummy,
-                self.model,
-                last_conv_layer_name=self.settings.last_conv_layer_name,
-                threshold=self.settings.threshold,
-                bundle=self.gradcam_bundle,
-            )
+            self.backend.extract_one(dummy)
 
     def _classify(self, raw: float) -> tuple[str, float]:
         if raw < self.settings.threshold:
             return "Parasitized", (1.0 - raw) * 100.0
         return "Uninfected", raw * 100.0
 
-    def _forward(self, batch_uint8: np.ndarray) -> np.ndarray:
-        x = tf.convert_to_tensor(batch_uint8, dtype=tf.float32)
-        with self._lock:
-            out = self.model(x, training=False)
-        return np.asarray(out, dtype=np.float32).reshape(-1)
-
-    def _gradcam_batch_uris(self, crops_rgb: np.ndarray) -> list[str]:
-        """Hitung Grad-CAM untuk sekumpulan sel sekaligus tanpa membuat ulang model."""
-        with self._lock:
-            _, heatmaps = compute_gradcam_batch(
-                crops_rgb,
-                self.model,
-                last_conv_layer_name=self.settings.last_conv_layer_name,
-                threshold=self.settings.threshold,
-                bundle=self.gradcam_bundle,
-            )
-        alpha = self.settings.gradcam_alpha
-        return [
-            encode_data_uri(overlay_gradcam(crop, hm, alpha=alpha), "PNG")
-            for crop, hm in zip(crops_rgb, heatmaps)
-        ]
-
     # single mode
     def predict(self, rgb: np.ndarray) -> PredictionResult:
         try:
             with self._lock:
-                probs, heatmaps = compute_gradcam_batch(
-                    np.expand_dims(rgb, axis=0),
-                    self.model,
-                    last_conv_layer_name=self.settings.last_conv_layer_name,
-                    threshold=self.settings.threshold,
-                    bundle=self.gradcam_bundle,
-                )
-            raw = float(np.clip(probs[0], 0.0, 1.0))
-            overlay = overlay_gradcam(rgb, heatmaps[0], alpha=self.settings.gradcam_alpha)
+                raw, conv_out = self.backend.extract_one(rgb)
+            raw = float(np.clip(raw, 0.0, 1.0))
+            heatmap = compute_cam_from_features(
+                conv_out,
+                self.backend.kernel_1d,
+                raw_prob=raw,
+                threshold=self.settings.threshold,
+            )
+            overlay = overlay_gradcam(rgb, heatmap, alpha=self.settings.gradcam_alpha)
             gradcam_b64 = encode_data_uri(overlay, "PNG")
         except Exception:
             logger.exception("Inferensi / Grad-CAM single gagal")
@@ -167,31 +209,31 @@ class MalariaInferenceService:
                 ),
             )
 
-        # 2. Klasifikasi batch
-        crops = np.stack([c.crop for c in seg.cells])
-        bs = s.smear_batch_size
+        # 2. Klasifikasi tiap sel & simpan peta fitur konvolusi untuk Grad-CAM instan
+        preds: list[CellPrediction] = []
+        conv_maps: list[np.ndarray] = []
         try:
-            raws = np.concatenate([self._forward(crops[i : i + bs]) for i in range(0, len(crops), bs)])
+            with self._lock:
+                for i, cell in enumerate(seg.cells, start=1):
+                    raw, conv_out = self.backend.extract_one(cell.crop)
+                    raw_f = float(np.clip(raw, 0.0, 1.0))
+                    label, conf = self._classify(raw_f)
+                    preds.append(
+                        CellPrediction(
+                            index=i,
+                            bbox=list(cell.bbox),
+                            prediction=label,
+                            confidence=round(conf, 2),
+                            raw_sigmoid=raw_f,
+                            threshold=s.threshold,
+                        )
+                    )
+                    conv_maps.append(conv_out)
         except Exception:
-            logger.exception("Inferensi batch gagal")
+            logger.exception("Inferensi multi-sel gagal")
             raise AppError(500, "INFERENCE_FAILED", "Terjadi kesalahan saat menjalankan prediksi.")
 
-        preds: list[CellPrediction] = []
-        for i, (cell, raw) in enumerate(zip(seg.cells, raws), start=1):
-            raw_f = float(np.clip(raw, 0.0, 1.0))
-            label, conf = self._classify(raw_f)
-            preds.append(
-                CellPrediction(
-                    index=i,
-                    bbox=list(cell.bbox),
-                    prediction=label,
-                    confidence=round(conf, 2),
-                    raw_sigmoid=raw_f,
-                    threshold=s.threshold,
-                )
-            )
-
-        # 3. Grad-CAM secara batch (1 pass terkombinasi, hemat RAM & cepat)
+        # 3. Buat Grad-CAM untuk sel prioritas langsung dari conv_maps (0 ekstra model pass!)
         para = sorted(
             (i for i, p in enumerate(preds) if p.prediction == "Parasitized"),
             key=lambda i: -preds[i].confidence,
@@ -201,18 +243,19 @@ class MalariaInferenceService:
             key=lambda i: preds[i].confidence,
         )
         selected = (para + unin)[: s.smear_gradcam_max_cells]
-        if selected:
+        for idx_cell in selected:
             try:
-                selected_crops = crops[selected]
-                uris = [
-                    uri
-                    for start in range(0, len(selected_crops), bs)
-                    for uri in self._gradcam_batch_uris(selected_crops[start : start + bs])
-                ]
-                for idx_cell, uri in zip(selected, uris):
-                    preds[idx_cell].gradcam_base64 = uri
+                hm = compute_cam_from_features(
+                    conv_maps[idx_cell],
+                    self.backend.kernel_1d,
+                    raw_prob=preds[idx_cell].raw_sigmoid,
+                    threshold=s.threshold,
+                )
+                ov = overlay_gradcam(seg.cells[idx_cell].crop, hm, alpha=s.gradcam_alpha)
+                preds[idx_cell].gradcam_base64 = encode_data_uri(ov, "PNG")
             except Exception:
-                logger.exception("Grad-CAM batch gagal (hasil klasifikasi tetap dikembalikan)")
+                logger.exception("Grad-CAM gagal untuk sel #%d", preds[idx_cell].index)
+        del conv_maps
 
         # 4. Statistik + gambar anotasi
         total = len(preds)
