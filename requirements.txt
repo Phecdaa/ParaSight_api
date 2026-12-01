@@ -6,4 +6,5 @@ pydantic-settings>=2.2
 numpy
 opencv-python-headless
 pillow
-tensorflow-cpu>=2.16
+tensorflow-cpu>=2.16; platform_machine != "aarch64" and platform_machine != "arm64"
+tensorflow>=2.16; platform_machine == "aarch64" or platform_machine == "arm64"
